@@ -1,0 +1,6 @@
+#!/bin/bash
+set -eu
+# 配置变更后仅在服务已运行时执行平滑的重启流程。
+"$(dirname "$0")/main" status >/dev/null 2>&1 || exit 0
+"$(dirname "$0")/main" stop
+"$(dirname "$0")/main" start

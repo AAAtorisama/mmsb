@@ -1,0 +1,12 @@
+#!/bin/bash
+set -eu
+
+for name in TRIM_APPDEST TRIM_PKGVAR TRIM_PKGETC TRIM_PKGTMP; do
+  eval "value=\${$name:-}"
+  if [ -z "$value" ]; then
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+      printf '缺少必需环境变量：%s\n' "$name" >> "$TRIM_TEMP_LOGFILE"
+    fi
+    exit 1
+  fi
+done

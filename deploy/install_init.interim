@@ -1,0 +1,16 @@
+#!/bin/bash
+# 联调形态 install_init（无网络）：依赖由运维离线预置到 $TRIM_PKGVAR/pysite。
+# 不在安装期执行 pip（NAS 无外网会导致长时间重试/安装超时）。始终以 0 退出，避免阻断安装。
+set -u
+LOG="${TRIM_TEMP_LOGFILE:-/dev/stderr}"
+log() { printf '%s\n' "$1" >> "$LOG" 2>/dev/null || true; }
+
+PYTHON="${FNMMEB_SYSTEM_PYTHON:-/vol1/@appcenter/python312/bin/python3}"
+SITE_DIR="${TRIM_PKGVAR:-/vol1/@appdata/fnmmeb}/pysite"
+
+if PYTHONPATH="$SITE_DIR" "$PYTHON" -c "import fastapi, uvicorn, pydantic, defusedxml, lxml" >/dev/null 2>&1; then
+  log "install_init: dependencies present in $SITE_DIR"
+else
+  log "install_init: dependencies not yet present in $SITE_DIR (will rely on offline pysite)"
+fi
+exit 0

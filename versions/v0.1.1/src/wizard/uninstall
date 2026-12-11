@@ -1,0 +1,33 @@
+[
+  {
+    "stepTitle": "卸载咩咩书编",
+    "items": [
+      {
+        "type": "select",
+        "field": "wizard_app_data_action",
+        "label": "应用数据处理方式（不影响原始小说）",
+        "initValue": "keep",
+        "options": [
+          {
+            "label": "保留应用数据、设置和备份",
+            "value": "keep"
+          },
+          {
+            "label": "删除应用数据、缓存、设置和备份",
+            "value": "delete"
+          }
+        ],
+        "rules": [
+          {
+            "required": true,
+            "message": "请选择应用数据处理方式"
+          }
+        ]
+      },
+      {
+        "type": "tips",
+        "helpText": "无论选择哪项，卸载都不会修改、移动、重命名或删除原始 EPUB/TXT 小说文件。"
+      }
+    ]
+  }
+]

@@ -1,0 +1,4 @@
+#!/bin/bash
+set -eu
+# 数据保留/删除已在 uninstall_init 中按向导选择处理；此处不触碰小说目录。
+exit 0

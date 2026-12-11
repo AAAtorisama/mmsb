@@ -1,0 +1,24 @@
+# Python
+server/.venv/
+__pycache__/
+*.pyc
+
+# Node
+web/node_modules/
+web/dist/
+
+# 构建/临时
+.build/
+server/_smoke/
+*.tmp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# release snapshots (via API, not tracked)
+versions/
+# test/temp
+.pytest_cache/
+_icon_*.png
+_exact_*.png

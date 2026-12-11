@@ -1,0 +1,363 @@
+#!/bin/bash
+set -u
+
+log_error() {
+  local message="$1"
+  if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+    printf '%s\n' "$message" >> "$TRIM_TEMP_LOGFILE"
+  fi
+  printf '%s\n' "$message" >&2
+}
+
+require_env() {
+  local name="$1"
+  eval "value=\${$name:-}"
+  if [ -z "$value" ]; then
+    log_error "缺少必需环境变量：$name"
+    exit 1
+  fi
+}
+
+APP_DEST="${TRIM_APPDEST:-}"
+APP_VAR="${TRIM_PKGVAR:-}"
+APP_TMP="${TRIM_PKGTMP:-}"
+PID_FILE="$APP_VAR/run/fnmmeb.pid"
+LOCK_DIR="$APP_VAR/run/lifecycle.lock.d"
+SOCKET_PATH="$APP_DEST/app.sock"
+PYTHON="${FNMMEB_PYTHON:-$APP_DEST/runtime/bin/python3}"
+SERVER_DIR="${FNMMEB_SERVER_DIR:-$APP_DEST/server}"
+START_WAIT_ITERATIONS="${FNMMEB_START_WAIT_ITERATIONS:-100}"
+STOP_WAIT_ITERATIONS="${FNMMEB_STOP_WAIT_ITERATIONS:-100}"
+LOCK_WAIT_ITERATIONS="${FNMMEB_LOCK_WAIT_ITERATIONS:-300}"
+LOCK_STALE_SECONDS="${FNMMEB_LOCK_STALE_SECONDS:-60}"
+LOCK_HELD=0
+
+read_pid() {
+  [ -f "$PID_FILE" ] || return 1
+  local pid
+  pid=$(cat "$PID_FILE" 2>/dev/null)
+  case "$pid" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$pid"
+}
+
+process_matches_app() {
+  local pid="$1"
+  if [ -r "/proc/$pid/cmdline" ]; then
+    local command_line
+    command_line=$(tr '\0' ' ' < "/proc/$pid/cmdline")
+    case "$command_line" in
+      *app.main:app*|*app.platform.fnos.server*) return 0 ;;
+    esac
+    if [ "${FNMMEB_TEST_MODE:-0}" = "1" ]; then
+      case "$command_line" in
+        *fake-python3*|*fake_uvicorn.pl*) return 0 ;;
+      esac
+    fi
+    return 1
+  fi
+  # Linux 上无法核验命令行时，绝不能按 PID 杀其他进程。
+  if [ "$(uname -s)" = "Linux" ]; then
+    return 1
+  fi
+  return 0
+}
+
+is_running() {
+  local pid
+  pid=$(read_pid) || return 1
+  kill -0 "$pid" 2>/dev/null && process_matches_app "$pid"
+}
+
+socket_is_alive() {
+  [ -S "$SOCKET_PATH" ] || return 1
+  if [ -x "$PYTHON" ]; then
+    "$PYTHON" -c 'import socket,sys
+s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+s.settimeout(0.5)
+s.connect(sys.argv[1])
+s.close()' "$SOCKET_PATH" >/dev/null 2>&1 && return 0
+  fi
+  if command -v perl >/dev/null 2>&1; then
+    perl -MIO::Socket::UNIX -MSocket=SOCK_STREAM -e \
+      'my $s=IO::Socket::UNIX->new(Type=>SOCK_STREAM,Peer=>$ARGV[0]); exit($s?0:1)' \
+      "$SOCKET_PATH" >/dev/null 2>&1 && return 0
+  fi
+  return 1
+}
+
+# 找出真正属于本应用、但没有写入 PID 文件的进程（崩溃/重启后 PID 丢失）。
+# 依据：命令行包含 app.main:app，且工作目录位于本应用安装目录之内。
+find_orphan_pid() {
+  local dir pid command_line cwd
+  for dir in /proc/[0-9]*; do
+    pid="${dir#/proc/}"
+    [ -r "$dir/cmdline" ] || continue
+    command_line=$(tr '\0' ' ' < "$dir/cmdline" 2>/dev/null) || continue
+    case "$command_line" in
+      *app.main:app*) ;;
+      *) continue ;;
+    esac
+    cwd=$(readlink "$dir/cwd" 2>/dev/null) || cwd=""
+    if [ -n "$cwd" ]; then
+      case "$cwd" in
+        "$SERVER_DIR"|"$SERVER_DIR"/*) ;;
+        *) continue ;;
+      esac
+    fi
+    printf '%s\n' "$pid"
+    return 0
+  done
+  return 1
+}
+
+# 收编孤儿进程：把真实 PID 写回 PID 文件，使后续 stop/status 可管理。
+adopt_orphan_pid() {
+  local pid
+  pid=$(find_orphan_pid) || return 1
+  mkdir -p "$APP_VAR/run"
+  printf '%s\n' "$pid" > "$PID_FILE"
+  return 0
+}
+
+acquire_lock() {
+  require_env TRIM_PKGVAR
+  mkdir -p "$APP_VAR/run"
+  local count=0
+  while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+    if [ -f "$LOCK_DIR/pid" ]; then
+      local lock_pid
+      lock_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+      case "$lock_pid" in
+        ''|*[!0-9]*) ;;
+        *)
+          if ! kill -0 "$lock_pid" 2>/dev/null; then
+            rm -rf -- "$LOCK_DIR"
+            continue
+          fi
+          ;;
+      esac
+    else
+      # mkdir 与写入 PID 之间崩溃时，仅在锁足够陈旧后回收，避免误抢活跃锁。
+      local lock_mtime now
+      lock_mtime=$(stat -c '%Y' "$LOCK_DIR" 2>/dev/null || printf '0')
+      now=$(date +%s)
+      if [ "$lock_mtime" -gt 0 ] && [ $((now - lock_mtime)) -ge "$LOCK_STALE_SECONDS" ]; then
+        log_error "检测到无 PID 的陈旧生命周期锁，已自动回收。"
+        rm -rf -- "$LOCK_DIR"
+        continue
+      fi
+    fi
+    if [ "$count" -ge "$LOCK_WAIT_ITERATIONS" ]; then
+      log_error "另一个生命周期操作正在执行，获取锁超时。"
+      return 1
+    fi
+    sleep 0.1
+    count=$((count + 1))
+  done
+  echo $$ > "$LOCK_DIR/pid"
+  LOCK_HELD=1
+}
+
+release_lock() {
+  if [ "$LOCK_HELD" -eq 1 ]; then
+    rm -f -- "$LOCK_DIR/pid"
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+    LOCK_HELD=0
+  fi
+}
+trap release_lock EXIT
+
+terminate_managed_process() {
+  local pid
+  pid=$(read_pid 2>/dev/null || true)
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    if ! process_matches_app "$pid"; then
+      rm -f -- "$PID_FILE"
+      log_error "PID 文件指向非本应用进程，已仅清理本应用陈旧 PID 文件，未发送信号。"
+      return 0
+    fi
+    kill -TERM "$pid" 2>/dev/null || true
+    local count=0
+    while kill -0 "$pid" 2>/dev/null && [ "$count" -lt "$STOP_WAIT_ITERATIONS" ]; do
+      sleep 0.1
+      count=$((count + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+  fi
+  rm -f -- "$PID_FILE" "$SOCKET_PATH"
+  return 0
+}
+
+start_service() {
+  require_env TRIM_APPDEST
+  require_env TRIM_PKGVAR
+  require_env TRIM_PKGTMP
+  acquire_lock || return 1
+
+  if is_running; then
+    if socket_is_alive; then
+      return 0
+    fi
+    log_error "服务进程仍存在，但 Unix Socket 不可用；请先停止并检查日志。"
+    return 1
+  fi
+  if socket_is_alive; then
+    # 自愈：崩溃或覆盖升级后 PID 文件可能丢失，但服务本身仍在运行。
+    # 能确认是本应用进程时收编为受管进程并视为启动成功；否则仅清理残留 Socket。
+    if adopt_orphan_pid; then
+      log_error "检测到本应用的孤儿进程，已按其 PID 重新纳入管理（无需重启）。"
+      return 0
+    fi
+    log_error "检测到活跃 Socket 但没有可识别的本应用进程，已清理残留 Socket 后继续启动。"
+    rm -f -- "$SOCKET_PATH"
+  fi
+
+  rm -f -- "$PID_FILE" "$SOCKET_PATH"
+  mkdir -p "$APP_VAR/run" "$APP_VAR/logs" "$APP_VAR/db" \
+    "$APP_VAR/cache" "$APP_VAR/backups" "$APP_TMP"
+
+  # 扫描白名单：允许运维在 $APP_VAR/scan-whitelist.json 配置可扫描的授权目录。
+  if [ -f "$APP_VAR/scan-whitelist.json" ]; then
+    FNMMEB_SCAN_WHITELIST=$(cat "$APP_VAR/scan-whitelist.json")
+    export FNMMEB_SCAN_WHITELIST
+  fi
+
+  if [ ! -x "$PYTHON" ]; then
+    log_error "私有 Python 运行时不可用：$PYTHON"
+    return 1
+  fi
+  if [ ! -f "$SERVER_DIR/app/main.py" ]; then
+    log_error "后端入口不存在：$SERVER_DIR/app/main.py"
+    return 1
+  fi
+
+  umask 007
+  export FNMMEB_STATIC_DIR="${FNMMEB_STATIC_DIR:-$APP_DEST/www}"
+  (
+    cd "$SERVER_DIR" || exit 1
+    nohup "$PYTHON" -m uvicorn app.main:app \
+      --uds "$SOCKET_PATH" --workers 1 \
+      >> "$APP_VAR/logs/server.log" 2>&1 &
+    echo $! > "$PID_FILE"
+  )
+
+  local count=0
+  while [ "$count" -lt "$START_WAIT_ITERATIONS" ]; do
+    if is_running && [ -S "$SOCKET_PATH" ]; then
+      # Uvicorn 会把 Socket 设为 0666；必须收紧，避免绕过网关直连。
+      if ! chmod 0600 "$SOCKET_PATH"; then
+        log_error "无法收紧 Unix Socket 权限。"
+        terminate_managed_process
+        return 1
+      fi
+      local socket_mode
+      socket_mode=$(stat -c '%a' "$SOCKET_PATH" 2>/dev/null)
+      if [ "$(uname -s)" = "Linux" ] && [ "$socket_mode" != "600" ]; then
+        log_error "Unix Socket 权限校验失败，期望 600，实际 ${socket_mode:-unknown}。"
+        terminate_managed_process
+        return 1
+      fi
+      return 0
+    fi
+    if ! is_running; then
+      log_error "服务启动失败，请检查 $APP_VAR/logs/server.log"
+      rm -f -- "$PID_FILE" "$SOCKET_PATH"
+      return 1
+    fi
+    sleep 0.1
+    count=$((count + 1))
+  done
+
+  log_error "服务启动超时，已终止残留进程并清理 PID/Socket。"
+  terminate_managed_process
+  return 1
+}
+
+stop_service() {
+  require_env TRIM_APPDEST
+  require_env TRIM_PKGVAR
+  acquire_lock || return 1
+  if ! is_running && socket_is_alive; then
+    # 自愈：先尝试收编孤儿进程，再按受管流程正常停止。
+    if ! adopt_orphan_pid; then
+      log_error "活跃 Socket 没有受管 PID，且未找到本应用进程；仅清理残留 Socket。"
+      rm -f -- "$SOCKET_PATH"
+      return 0
+    fi
+  fi
+  terminate_managed_process
+}
+
+status_service() {
+  require_env TRIM_APPDEST
+  require_env TRIM_PKGVAR
+  if is_running && socket_is_alive; then
+    exit 0
+  fi
+  if is_running; then
+    log_error "服务进程存在，但 Unix Socket 不可用。"
+    exit 1
+  fi
+  if socket_is_alive; then
+    if adopt_orphan_pid; then
+      exit 0
+    fi
+    log_error "活跃 Socket 没有受管 PID，且未找到本应用进程，状态异常。"
+    exit 1
+  fi
+  exit 3
+}
+
+health_service() {
+  require_env TRIM_APPDEST
+  require_env TRIM_PKGVAR
+  if ! is_running || ! socket_is_alive; then
+    return 1
+  fi
+  local response
+  response=$("$PYTHON" -c 'import socket,sys
+s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+s.settimeout(3)
+s.connect(sys.argv[1])
+s.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+chunks=[]
+while True:
+    chunk=s.recv(65536)
+    if not chunk:
+        break
+    chunks.append(chunk)
+s.close()
+sys.stdout.buffer.write(b"".join(chunks))' "$SOCKET_PATH" 2>/dev/null) || true
+  if [ -z "$response" ] && command -v perl >/dev/null 2>&1; then
+    response=$(perl -MIO::Socket::UNIX -MSocket=SOCK_STREAM -e \
+      'my $s=IO::Socket::UNIX->new(Type=>SOCK_STREAM,Peer=>$ARGV[0]) or exit 1; $s->autoflush(1); print $s "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"; while(<$s>){print}' \
+      "$SOCKET_PATH" 2>/dev/null) || true
+  fi
+  case "$response" in
+    *'"status":"ok"'*|*'"status": "ok"'*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+case "${1:-}" in
+  start)
+    start_service
+    ;;
+  stop)
+    stop_service
+    ;;
+  status)
+    status_service
+    ;;
+  health)
+    health_service
+    ;;
+  *)
+    log_error "用法：$0 {start|stop|status|health}"
+    exit 1
+    ;;
+esac

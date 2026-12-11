@@ -1,0 +1,25 @@
+{
+  "generatedAt": "2026-12-10T17:33:57",
+  "results": [
+    {
+      "label": "~1MB/200章",
+      "sizeMB": 0.67,
+      "chapters": 200,
+      "openMs": 30.7,
+      "readFirstChapterMs": 0.9,
+      "searchHits": 2,
+      "searchMs": 9.7,
+      "saveCopyMs": 81.5
+    },
+    {
+      "label": "~5MB/1000章",
+      "sizeMB": 3.35,
+      "chapters": 1000,
+      "openMs": 39.5,
+      "readFirstChapterMs": 2.2,
+      "searchHits": 2,
+      "searchMs": 49.0,
+      "saveCopyMs": 291.8
+    }
+  ]
+}

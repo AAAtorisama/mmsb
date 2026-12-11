@@ -1,0 +1,22 @@
+#!/bin/bash
+set -eu
+umask 077
+
+: "${TRIM_APPDEST:?缺少 TRIM_APPDEST}"
+: "${TRIM_PKGVAR:?缺少 TRIM_PKGVAR}"
+: "${TRIM_PKGETC:?缺少 TRIM_PKGETC}"
+: "${TRIM_PKGTMP:?缺少 TRIM_PKGTMP}"
+mkdir -p "$TRIM_PKGVAR/db" "$TRIM_PKGVAR/cache" "$TRIM_PKGVAR/logs" \
+  "$TRIM_PKGVAR/backups" "$TRIM_PKGVAR/run" "$TRIM_PKGTMP"
+
+backup_root="${TRIM_TEMP_UPGRADE_FOLDER:-$TRIM_PKGVAR/backups/pre-upgrade}"
+previous_status="stopped"
+if [ -f "$backup_root/service-status" ]; then
+  previous_status=$(cat "$backup_root/service-status")
+fi
+if [ "$previous_status" = "running" ]; then
+  "$(dirname "$0")/main" start
+  "$(dirname "$0")/main" health
+elif "$(dirname "$0")/main" status >/dev/null 2>&1; then
+  "$(dirname "$0")/main" health
+fi

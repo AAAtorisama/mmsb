@@ -1,0 +1,16 @@
+appname=fnmmeb
+version=0.1.1
+display_name=咩咩书编
+desc=飞牛 fnOS 上的 EPUB 精修工作台：双击 epub 悬浮窗打开，代码视图+实时预览编辑，默认另存副本。
+source=thirdparty
+platform=x86
+maintainer=小羊咩咩
+maintainer_url=
+os_min_version=1.2.0
+desktop_uidir=ui
+desktop_applaunchname=fnmmeb.main
+ctl_stop=true
+checkport=false
+disable_authorization_path=false
+install_type=
+changelog=0.1.1：更换应用图标为「奶油羊·微笑」（圆角透明、贴合飞牛桌面风格）。

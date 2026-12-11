@@ -1,0 +1,25 @@
+#!/bin/bash
+set -eu
+
+: "${TRIM_PKGVAR:?缺少 TRIM_PKGVAR}"
+backup_root="${TRIM_TEMP_UPGRADE_FOLDER:-$TRIM_PKGVAR/backups/pre-upgrade}"
+mkdir -p "$backup_root"
+
+if "$(dirname "$0")/main" status >/dev/null 2>&1; then
+  printf 'running\n' > "$backup_root/service-status"
+else
+  printf 'stopped\n' > "$backup_root/service-status"
+fi
+
+# 阶段 1 尚无数据库。若后续已存在数据库，必须先实现 SQLite Online Backup，
+# 不得用 cp 直接复制 WAL 活跃数据库后冒充一致备份。
+if [ -f "$TRIM_PKGVAR/db/library.sqlite3" ]; then
+  if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+    printf '检测到数据库，但一致性备份尚未实现；已中止升级以保护数据。\n' >> "$TRIM_TEMP_LOGFILE"
+  fi
+  exit 1
+fi
+if [ -n "${TRIM_PKGETC:-}" ] && [ -d "$TRIM_PKGETC" ]; then
+  mkdir -p "$backup_root/etc"
+  cp -a "$TRIM_PKGETC/." "$backup_root/etc/"
+fi

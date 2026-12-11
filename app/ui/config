@@ -1,0 +1,26 @@
+{
+  ".url": {
+    "fnmmeb.editor": {
+      "title": "用咩咩书编打开",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/fnmmeb",
+      "gatewaySocket": "app.sock",
+      "url": "/app/fnmmeb",
+      "allUsers": true,
+      "fileTypes": ["epub"],
+      "noDisplay": true
+    },
+    "fnmmeb.main": {
+      "title": "咩咩书编",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/fnmmeb",
+      "gatewaySocket": "app.sock",
+      "url": "/app/fnmmeb",
+      "allUsers": true
+    }
+  }
+}
